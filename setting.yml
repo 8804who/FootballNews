@@ -11,7 +11,7 @@ teams:
   - name: Atletico Madrid
   - name: Bayern Munich
 
-model: gpt-5-mini
+model: gpt-5.6-luna
 # Newer models (gpt-5.4+) don't reason unless asked. The Oct 2026 comparison
 # (WORK_REPORT.ko.md) favoured gpt-5.4-mini with `reasoning_effort: low`;
 # check it on a few more weeks with evaluate/harness.py before switching.
