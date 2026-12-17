@@ -41,10 +41,15 @@ class FotMobCrawler:
                         "() => JSON.parse(document.getElementById('__NEXT_DATA__').textContent)"
                     )
                     page_props = next_data.get("props", {}).get("pageProps", {})
+                    # Since 2026-12 FotMob answers the browser's /api/data/teams
+                    # call with 403 and ships the team under an SWR fallback key.
+                    fallback = page_props.get("fallback") or {}
                     if "fixtures" in page_props and "details" in page_props:
                         team_data = page_props
                     elif "team" in page_props:
                         team_data = page_props["team"]
+                    elif isinstance(fallback.get(f"team-{team_id}"), dict):
+                        team_data = fallback[f"team-{team_id}"]
                     if team_data:
                         print("Captured team data from __NEXT_DATA__")
                 except Exception as e:
@@ -161,7 +166,8 @@ class FotMobCrawler:
                 t_date_str = t.get('transferDate')
                 if t_date_str:
                     try:
-                        t_date = datetime.strptime(t_date_str, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
+                        # FotMob sends "…T09:47:08Z" here, with no milliseconds
+                        t_date = datetime.fromisoformat(t_date_str.replace("Z", "+00:00")).astimezone(timezone.utc)
                         if start_date <= t_date <= end_date:
                             transfers.append({
                                 "player": t.get('name'),
