@@ -155,5 +155,3 @@ class LLMSummarizer:
 
         return "\n\n".join(sections_out)
 
-
-llmSummarizer = LLMSummarizer()

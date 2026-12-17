@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import edition
 from edition import NewsItem
+from models import Match
 from evaluate import cost, judge, match_facts, news_grounding, section_completeness
 
 UTC = timezone.utc
@@ -38,14 +39,14 @@ def edition_text(story: str, headline: str = "**헤드라인입니다**") -> str
 class MatchFactsTest(unittest.TestCase):
     def test_correct_minutes_and_players_pass(self):
         story = "Bruno Fernandes가 40분 동점골을 넣었고 61분, 68분에도 골망을 흔들었습니다. 후반 30분 교체된 Amad Diallo도 활기를 더했습니다."
-        result = match_facts.evaluate(edition_text(story), [MU_BLOCK])
+        result = match_facts.evaluate(edition_text(story), [Match.from_block(MU_BLOCK)])
         self.assertEqual(result["failed"], [])
         self.assertEqual(result["score"], 1.0)
 
     def test_own_goal_credited_to_the_wrong_player_fails(self):
         # The sent Aug 31 edition: the 56' goal was Jacob Greaves' own goal.
         story = "40분 Bruno Fernandes의 동점골을 시작으로 56분 추가골과 61·68분 연속 득점으로 Bruno가 해트트릭을 완성했습니다."
-        result = match_facts.evaluate(edition_text(story), [MU_BLOCK])
+        result = match_facts.evaluate(edition_text(story), [Match.from_block(MU_BLOCK)])
         self.assertEqual(len(result["failed"]), 1)
         self.assertIn("56' Bruno", result["failed"][0])
 
@@ -53,18 +54,18 @@ class MatchFactsTest(unittest.TestCase):
         # Harness false alarms: the minutes belong to a team or a conceded goal.
         story = ("전반 8', 10'에 빠르게 앞섰지만 전반 추가시간 Bruno Fernandes가 추격골을 넣었습니다. "
                  "79분까지 0-3으로 밀렸지만, Amad Diallo가 추격했습니다. 전반 44분 먼저 실점했지만 Bruno Fernandes가 반격했습니다.")
-        self.assertEqual(match_facts.extract_claims(edition_text(story), [MU_BLOCK]), [])
+        self.assertEqual(match_facts.extract_claims(edition_text(story), [Match.from_block(MU_BLOCK)]), [])
 
     def test_durations_conceded_goals_and_the_headline_are_not_claims(self):
         story = ("초반 29분 실점으로 끌려갔지만 Bruno Fernandes가 반격했습니다. "
                  "7분 사이에 두 골이 터졌고 Bruno Fernandes는 3분 뒤 쐐기를 박았습니다.")
         headline = "**초반 2분의 충격을 뒤집은 Bruno Fernandes**"
-        result = match_facts.evaluate(edition_text(story, headline), [MU_BLOCK])
+        result = match_facts.evaluate(edition_text(story, headline), [Match.from_block(MU_BLOCK)])
         self.assertEqual((result["checked"], result["failed"]), (0, []))
 
     def test_someone_not_in_the_match_fails(self):
         story = "Kevin De Bruyne가 75분에 결승골을 넣었습니다."
-        self.assertIn("not in this week's match events", match_facts.evaluate(edition_text(story), [MU_BLOCK])["failed"][0])
+        self.assertIn("not in this week's match events", match_facts.evaluate(edition_text(story), [Match.from_block(MU_BLOCK)])["failed"][0])
 
     def test_no_events_means_unmeasured(self):
         self.assertIsNone(match_facts.evaluate(edition_text("Bruno가 40분에 골"), [])["score"])
@@ -73,13 +74,13 @@ class MatchFactsTest(unittest.TestCase):
 class ResultLineTest(unittest.TestCase):
     def test_away_win_is_spelled_out(self):
         block = "## 🏟️ Match: vs Fulham\n- **Date:** 2026-08-24 19:00\n- **Venue:** Away\n- **Score:** 2 - 3\n---\n"
-        self.assertIn("- **Result:** Fulham 2 - 3 Chelsea (Chelsea won)", edition.with_result_line(block, "Chelsea"))
+        self.assertIn("- **Result:** Fulham 2 - 3 Chelsea (Chelsea won)", edition.with_result_line(Match.from_block(block), "Chelsea"))
 
     def test_home_loss_and_draw(self):
         home = "## 🏟️ Match: vs Brighton\n- **Venue:** Home\n- **Score:** 0 - 1\n"
         draw = "## 🏟️ Match: vs Fleetwood\n- **Venue:** Away\n- **Score:** 1 - 1\n"
-        self.assertIn("(Arsenal lost)", edition.with_result_line(home, "Arsenal"))
-        self.assertIn("(Arsenal drew)", edition.with_result_line(draw, "Arsenal"))
+        self.assertIn("(Arsenal lost)", edition.with_result_line(Match.from_block(home), "Arsenal"))
+        self.assertIn("(Arsenal drew)", edition.with_result_line(Match.from_block(draw), "Arsenal"))
 
 
 class CoverageTest(unittest.TestCase):
@@ -91,8 +92,8 @@ class CoverageTest(unittest.TestCase):
             {"utc_time": "2026-10-25T16:00:00.000Z", "finished": False, "home": "X", "away": "Arsenal"},
             {"utc_time": "2026-10-18T14:00:00.000Z", "finished": True, "home": "Forest", "away": "Arsenal", "score": "0 - 1"},
         ]
-        blocks = ["## 🏟️ Match: vs Bayern\n- **Date:** 2026-10-21 19:00\n"]
-        finished, missing = edition.uncollected_fixtures(fixtures, blocks, start, end)
+        matches = [Match.from_block("## 🏟️ Match: vs Bayern\n- **Date:** 2026-10-21 19:00\n")]
+        finished, missing = edition.uncollected_fixtures(fixtures, matches, start, end)
         self.assertEqual(finished, 2)
         self.assertEqual([f["away"] for f in missing], ["Burnley"])
 

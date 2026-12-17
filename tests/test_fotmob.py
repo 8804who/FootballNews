@@ -9,6 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import edition
+from models import Match
 from scrappers.fotmob import FotMobCrawler, team_payload
 
 UTC = timezone.utc
@@ -91,7 +92,7 @@ class CrawlerTimestampsTest(unittest.TestCase):
             fixture("2026-12-14T15:00:00Z", finished=False),
         ]}}}
         matches = _NoBrowser().get_team_matches(self.start, self.end, team, 9825)
-        self.assertEqual([(m["local_date_str"], m["venue"]) for m in matches],
+        self.assertEqual([(f"{Match.from_fotmob(m).kickoff:%Y-%m-%d %H:%M}", m["venue"]) for m in matches],
                          [("2026-12-13 15:00", "Home"), ("2026-12-11 20:00", "Away")])
 
     def test_transfers_in_window_either_format(self):

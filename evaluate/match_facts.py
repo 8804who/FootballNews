@@ -31,18 +31,9 @@ failed  : list[str]    — e.g. "64' Bukayo Saka — no event for him at that mi
 import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from models import Match
 from newsletter_sections import HEADLINE, NEWS_HEADING_RE, section_re
 from team_names import canonical, fold
-
-# "- `64'` **Arsenal**:  - ⚽ Goal: Jurriën Timber (1 - 0) (assist by Declan Rice)"
-_EVENT_RE = re.compile(
-    r"^- `(\d+)(?:\+(\d+))?'` \*\*.+?\*\*:\s*-\s*\S+\s*"
-    r"(Goal|Player Substitution|Yellow Card|Red Card[^:]*):\s*(.+)$",
-    re.MULTILINE,
-)
-_SCORER_RE = re.compile(r"^(.+?)\s*\(\d+\s*-\s*\d+\)")
-_ASSIST_RE = re.compile(r"assist by ([^)]+)\)")
-_TEAMS_RE = re.compile(r"^\| Stat \| (.+?) \| (.+?) \|$|^## .*?Match: (?:vs|@) (.+)$", re.MULTILINE)
 
 # A match minute, optionally after 전반/후반; not part of a range ("64~71분")
 # and not a duration ("7분 사이에", "3분 뒤").
@@ -78,31 +69,19 @@ def _tokens(name: str) -> Set[str]:
     return {w for w in re.findall(r"[^\W\d_]+", fold(name)) if len(w) >= 3}
 
 
-def parse_events(blocks: Sequence[str]) -> List[Tuple[int, Set[str]]]:
+def parse_events(matches: Sequence[Match]) -> List[Tuple[int, Set[str]]]:
     """(minute, name tokens) for every goal, assist, substitution and card."""
-    events = []
-    for block in blocks:
-        for m in _EVENT_RE.finditer(block):
-            minute = int(m.group(1)) + int(m.group(2) or 0)
-            kind, rest = m.group(3), m.group(4)
-            if kind == "Goal":
-                scorer = _SCORER_RE.match(rest)
-                names = [scorer.group(1) if scorer else rest]
-                assist = _ASSIST_RE.search(rest)
-                if assist and assist.group(1).strip() != "None":
-                    names.append(assist.group(1))
-            elif kind == "Player Substitution":
-                names = rest.split("->")
-            else:
-                names = [rest]
-            events.extend((minute, _tokens(n)) for n in names if n.strip())
-    return events
+    return [(e.minute, _tokens(name))
+            for m in matches for e in m.events if e.minute is not None
+            for name in e.people]
 
 
-def _team_tokens(blocks: Sequence[str]) -> Set[str]:
+def _team_tokens(matches: Sequence[Match]) -> Set[str]:
+    """Words of every club name in the match data: each opponent, and both
+    sides as the stats table names them."""
     tokens: Set[str] = set()
-    for m in _TEAMS_RE.finditer("\n".join(blocks)):
-        for name in m.groups():
+    for m in matches:
+        for name in (m.opponent, *((m.home_team, m.away_team) if m.stats else ())):
             if name:
                 tokens |= _tokens(name)
     return tokens
@@ -144,10 +123,10 @@ def _agent(clause: str, minute: re.Match, people: List[re.Match]) -> Optional[st
     return None
 
 
-def extract_claims(text: str, blocks: Sequence[str]) -> List[Tuple[str, int, str, bool]]:
+def extract_claims(text: str, matches: Sequence[Match]) -> List[Tuple[str, int, str, bool]]:
     """(minute as written, minute as a number, name, soft) for each minute in
     the match part whose player can be told from its clause."""
-    teams = _team_tokens(blocks)
+    teams = _team_tokens(matches)
     claims = []
     for sentence in re.split(r"(?<=[.!?])\s+|\n+", _match_part(text)):
         for clause in _CLAUSE_SPLIT_RE.split(sentence):
@@ -169,21 +148,21 @@ def extract_claims(text: str, blocks: Sequence[str]) -> List[Tuple[str, int, str
     return claims
 
 
-def evaluate(newsletter_text: str, blocks: Sequence[str]) -> Dict:
+def evaluate(newsletter_text: str, matches: Sequence[Match]) -> Dict:
     """
     Args:
         newsletter_text: full text of the newsletter file
-        blocks:          this edition's match blocks (utils.load_match_blocks)
+        matches:         this edition's matches (utils.load_match_blocks)
     Returns:
         {"score": float | None, "checked": int, "failed": [str]}
     """
-    events = parse_events(blocks)
+    events = parse_events(matches)
     if not events:
         return {"score": None, "checked": 0, "failed": []}
     known = set().union(*(names for _, names in events))
 
     checked, failed = 0, []
-    for written, minute, name, soft in extract_claims(newsletter_text, blocks):
+    for written, minute, name, soft in extract_claims(newsletter_text, matches):
         words = _tokens(name)
         at_minute = any(abs(minute - m) <= 1 and words & names for m, names in events)
         if at_minute:

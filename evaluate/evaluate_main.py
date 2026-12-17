@@ -129,8 +129,9 @@ def evaluate_newsletter(newsletter_file: Path, use_judge: bool = False,
     text = strip_links(raw)
 
     start, end = edition.edition_window(nl_date)
-    blocks = load_match_blocks(token, nl_date)
-    fotmob_matches, source_players = load_fotmob_for_team(token, nl_date)
+    fixtures = edition.load_fixtures(token, start, nl_date, root=utils.DATA_ROOT)
+    collected = load_match_blocks(token, nl_date)
+    fotmob_matches, source_players = load_fotmob_for_team(token, nl_date, collected)
     inputs = load_inputs(newsletter_file)
     news_items = edition_news_items(newsletter_file, token, nl_date, inputs)
     transfers = load_transfer_lines(token, nl_date)
@@ -150,10 +151,9 @@ def evaluate_newsletter(newsletter_file: Path, use_judge: bool = False,
     m5 = language_compliance.evaluate(raw)
     headline_words = {item.link: news_grounding.build_source_words(item.source_text, set()) for item in news_items}
     m6 = news_grounding.evaluate(raw, news_words, headline_words)
-    m7 = match_facts.evaluate(text, blocks)
+    m7 = match_facts.evaluate(text, collected)
     m8 = judge.evaluate(
-        raw, edition.matches_markdown(team_from_token(token), blocks, start, end,
-                                      edition.load_fixtures(token, start, nl_date, root=utils.DATA_ROOT)),
+        raw, edition.matches_markdown(team_from_token(token), collected, start, end, fixtures),
         {item.link: item.source_text for item in news_items}, model=judge_model,
     ) if use_judge else _NO_JUDGE
 
@@ -180,8 +180,7 @@ def evaluate_newsletter(newsletter_file: Path, use_judge: bool = False,
         if weight_sum > 0 else None
     )
     generation_calls = cost.edition_calls(newsletter_file)
-    finished, uncollected = edition.uncollected_fixtures(
-        edition.load_fixtures(token, start, nl_date, root=utils.DATA_ROOT), blocks, start, end)
+    finished, uncollected = edition.uncollected_fixtures(fixtures, collected, start, end)
 
     return {
         "date":    date_str,

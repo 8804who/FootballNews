@@ -1,6 +1,6 @@
 # Code review: architecture, performance, readability, reusability
 
-_2026-12-17 · whole codebase at `a035fa1` · section 0 is fixed (see below); everything else is a proposal._
+_2026-12-17 · whole codebase at `a035fa1` · done: section 0, 1.1, 2.2, 2.3 (each marked ✅ with what was measured); everything else is a proposal._
 
 Overall: the domain logic is in good shape. `edition.py`, `team_names.py`, `newsletter_sections.py`, the citations design, and the evaluation/gate split are well-reasoned, and their docstrings explain *why*. The weak spots are at the edges: the FotMob scraper, import-time configuration, and markdown used as a data format between pipeline stages. The items below are ordered by value within each section.
 
@@ -16,7 +16,7 @@ Overall: the domain logic is in good shape. `edition.py`, `team_names.py`, `news
 
 **What was done**
 - **0.1:** the judge model is `judge_model` in `setting.yml` (now `gpt-5.6-luna`, falling back to `model`), read by `judge.py` without `config.py`. `runs.yml`, CLAUDE.md and AGENTS.md were updated, and `gpt-5.6-luna` was added to `pricing.yml`. **Still open:** the judge hasn't been re-run on its six calibration cases with luna. Faithfulness scores from 2026-12-21 on come from a different judge; run `python evaluate/harness.py --rescore --judge` before comparing them with earlier weeks.
-- **0.2:** `edition.parse_utc()` reads timestamps with or without milliseconds. Match kickoffs, transfer dates and `fixture_kickoff` use it, and an unreadable kickoff now logs a warning instead of disappearing.
+- **0.2:** `parse_utc()` (now in `models.py`, re-exported by `edition`) reads timestamps with or without milliseconds. Match kickoffs, transfer dates and `fixture_kickoff` use it, and an unreadable kickoff now logs a warning instead of disappearing.
 - **0.3:** `scrappers/fotmob.team_payload()` tries the page props, `team` and the SWR fallback in order, and takes the first one with `details` and `fixtures`.
 - `tests/test_fotmob.py` covers all three without a browser. This partly closes the first gap in section 5: these tests use hand-written payloads, and saving real ones is still worth doing.
 
@@ -24,13 +24,20 @@ Overall: the domain logic is in good shape. `edition.py`, `team_names.py`, `news
 
 ## 1. Architecture
 
-### 1.1 Stop using markdown as the data contract between collect and generate (highest value)
+### 1.1 Stop using markdown as the data contract between collect and generate (highest value): ✅ done 2026-12-17
 `fotmob.py` turns structured JSON into markdown (`generate_matches_markdown_report`). `edition.py` parses it back with 5 regexes (`_MATCH_HEADER_RE`, `_KICKOFF_RE`, `_VENUE_RE`, `_SCORE_LINE_RE`, …). `evaluate/utils.py` parses the same markdown again with a *different* parser (`_parse_fotmob_matches` splits on `"Match:"`, and `_EVENT_RE` extracts player names). Three representations of one match means:
 - any wording change in the report breaks two parsers silently;
 - match identity is `(kickoff, opponent string)` instead of FotMob's match `id`;
 - the shootout logic has to re-join markdown blocks to `fixtures.json` by kickoff time.
 
 **Proposal:** have collect write `team_daily_report_{team}_matches.json` (a list of match dicts with `id`, `utc_time`, `home`, `away`, `score`, `venue`, `events`, `stats`), the same way it already writes `fixtures.json` and `overview.json`. Add a `Match` dataclass in a small `models.py`. `edition.load_matches` dedupes by `id`, and `matches_markdown()` becomes the *only* markdown renderer, used just before the LLM call. The evaluation reads the same `Match` objects instead of regex-parsing. Keep the `.md` reader as a legacy path for old folders, as `load_news` already does for lines without timestamps.
+
+**What was done**
+- `models.py`: `Match` and `Event` dataclasses. `Match.from_fotmob` reads `matches.json`, and `Match.from_block` reads an old `matches.md` section, keeping its original text. `render_block` is now the only renderer of the model's match markdown.
+- Collect writes `team_daily_report_{team}_matches.json` (with FotMob's match `id` and `scraped_at`) instead of `matches.md`. `edition.load_matches` reads either, preferring JSON, and returns `Match` objects. Generate, `evaluate/utils`, `match_facts` and `gate` all read those objects. The two other parsers (`_parse_fotmob_matches`/`_EVENT_RE` in `utils`, `_EVENT_RE` in `match_facts`) and the gate's goal regex are gone.
+- Within a week, matches are still deduplicated by `(kickoff, opponent)`, so a match in an old `.md` folder and a new `.json` folder counts once. The `id` joins a match to its fixture (shootouts, coverage) and keys the cache (2.2).
+- **Verified:** `render_block` reproduces all 185 match blocks in the local data byte for byte, both read straight from markdown and after a JSON round trip. A before/after snapshot over every local edition shows the model's input identical for all 1,155 club-editions (11 clubs × 105 edition dates). Of 142 scored editions, 141 scored identically. The other (Atlético, 2026-12-07) went from 97.1 to 100, because the old regex took only `[A-Z]` initials: "Álex Baena", who is in that week's events, was flagged as a hallucinated name. The gate lost the same false warning. `METRICS_VERSION` was not bumped: the metric's definition didn't change, and one edition moved (stored `summary.json` files are not rewritten).
+- **Speed:** none, by design. Loading every edition's data took 1.45 s before and 1.58 s after across 1,155 club-editions (about +0.1 ms per club). Generation time is LLM calls (see 2.3).
 
 ### 1.2 Remove import-time side effects in `config.py`
 `config.py` reads four YAML files relative to the **current working directory** and does `os.environ["OPENAI_API_KEY"]` when it is imported. Any module that imports it (almost all of them) therefore:
@@ -77,11 +84,37 @@ Each club launches a **new Chromium** for the team page, again for the transfers
 - Replace `wait_for_timeout(8000)` with `page.expect_response(lambda r: …)` / `wait_for_selector(...)`, which return as soon as the data has arrived, plus a timeout.
 - Read match events from the match page's `__NEXT_DATA__` / API JSON instead of DOM class names (`MatchEventItemWrapper`, `bounding_box()` to decide home/away). This is faster and much less fragile: CSS-module class names change with every FotMob deploy.
 
-### 2.2 Don't re-scrape the same match three times
+### 2.2 Don't re-scrape the same match three times: ✅ done 2026-12-17
 `LOOKBACK_DAYS = 3` means each finished match is fully re-scraped on three consecutive days. Keep a per-club cache keyed by match `id` (only possible once 1.1 is done). Re-scrape only matches newer than about 36 h, the window in which FotMob still corrects events, and copy older ones forward.
 
-### 2.3 Parallelism where work is I/O-bound
+**What was done**
+- `collect_news.known_matches` loads the club's `matches.json` from the last 3 days and today (the newest copy of each match wins). `fotmob.get_team_matches` reuses an entry instead of opening the match page when it has the same score and was scraped at least `models.SETTLED_AFTER` = 6 h after kickoff. Otherwise the match is scraped again, so a match first collected right after the final whistle still gets FotMob's final data the next day.
+- `collect_news.yaml` downloads the previous 3 days' `*_matches.json` before the run. If none are found, it's a full scrape, as before. The log line shows "N scraped, M reused".
+- Folder names now use the UTC day (`datetime.now(timezone.utc)`), like every other stage. They used to be local time.
+
+**Measured**
+| | Before | After |
+|---|---|---|
+| One match-page scrape, live (6 scrapes) | 14.7 s each (14.3–15.4) | skipped when reused |
+| A club with one finished match, live | 42.8 s (mean of 6 clubs) | 21.8 s when the match is reused |
+| FotMob pass over 11 clubs, live, 6 matches | 388 s | 238 s (all 6 reused) |
+| Match scrapes, replayed over every collection since the 3-day lookback (2026-11-01 to 12-17, 35 days, 93 matches) | 247 (2.66 per match) | 98: **60% fewer** |
+| Match scrapes per collection day (same replay) | 7.06 | 2.80 |
+
+At about 15 s a scrape, the replayed history works out to roughly 65 s less FotMob work per daily run (≈107 s → ≈42 s). That figure is an estimate: replayed counts multiplied by the measured time per scrape. Scrape times in the replay are the real start times of the successful collect runs.
+
+**Not measured yet:** a real CI collect run with the cache. The first one has nothing to reuse, because earlier folders only have `.md`. Reuse starts the day after this ships.
+
+### 2.3 Parallelism where work is I/O-bound: ✅ generation done 2026-12-17 (collect and SMTP still open)
 - `generate_newsletter.py`: each club's two LLM calls are independent, and clubs are independent of each other. A `ThreadPoolExecutor(max_workers=4)` over clubs (or `llm.batch`) cuts generation wall time by about 4× with the same tokens.
+  **Done:** `generate_all()` runs 6 clubs at a time (`--workers`, `1` = the old order), each with its own `LLMSummarizer`. The module-level `llmSummarizer` singleton, which built an OpenAI client at import time, is gone. Measured on the 2026-12-07 edition (11 clubs, `gpt-5.6-luna`), the old code against the new, two runs each:
+
+  | | Run 1 | Run 2 | Mean |
+  |---|---|---|---|
+  | Before: one club after another | 172 s | 170 s | 171 s |
+  | After: 6 at a time | 33 s | 32 s | **32.5 s (−81%, 5.3× faster)** |
+
+  Both versions made the same 20 calls with the same 75,715 input tokens (identical model input). The sum of per-call times was 161–169 s either way, so concurrency didn't slow individual calls. Cost is unchanged, about $0.03 per edition on luna. With `gpt-5-mini`, the 2026-11-23, 11-30 and 12-07 editions spent 698–820 s in LLM calls one after another. The parallel run wasn't measured on that model.
 - `collect_news.py`: run RSS/BBC fetching concurrently with FotMob, or run clubs in parallel with one browser context each.
 - `send_mail.py`/`smtp_sender.py`: each email opens a **new SMTP connection** with STARTTLS and login. Open one connection per run (a context manager on `SMTPSender`) and reconnect only on failure.
 
@@ -151,7 +184,7 @@ Google News and BBC are already separate files with separate parsers (`load_news
 
 1. ~~**0.1-0.3**~~ done 2026-12-17 (the luna judge calibration is still open).
 2. **2.1 + 3.1**: one browser, no sleeps, JSON instead of DOM. This is where the latest bugs came from.
-3. **1.1 + 2.2 + 3.2**: structured match JSON, match-id cache, `dates.py`.
+3. ~~**1.1 + 2.2**~~ done 2026-12-17, with generation in parallel (2.3); **3.2** (`dates.py`) still open.
 4. **1.2 + 1.3 + 1.5**: config, singletons, packaging (mostly mechanical, low risk with the existing tests).
 5. **2.4 + 3.3**: `EditionSources` and a metric registry. Remember that a change in metric *behaviour* needs a `METRICS_VERSION` bump; a pure refactor shouldn't move any score, and `tests/golden/` will confirm that.
 6. **4.x** as new sources or models are added.

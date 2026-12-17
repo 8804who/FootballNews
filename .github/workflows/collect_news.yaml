@@ -41,6 +41,19 @@ jobs:
         run: |
           playwright install chromium --with-deps
 
+      # Matches earlier runs already scraped in full are copied instead of
+      # scraped again (collect_news.known_matches). Only the small
+      # matches.json files are needed; none found just means a full scrape.
+      - name: Download recent match data from GCS
+        run: |
+          for i in $(seq 1 3); do
+            DATE=$(date -u -d "-${i} days" +%Y%m%d)
+            mkdir -p datas/fotmob/${DATE}
+            gcloud storage cp \
+              "gs://my-football-news/football-news/datas/fotmob/${DATE}/*_matches.json" \
+              datas/fotmob/${DATE}/ || true
+          done
+
       - name: Run collect_news.py
         run: |
           python collect_news.py

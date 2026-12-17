@@ -1,14 +1,16 @@
 import argparse
 import json
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Tuple
 
 import edition
-from config import TEAMS
+from config import MODEL, TEAMS
 from summarizers import blocks
-from summarizers.llm import llmSummarizer
+from summarizers.llm import LLMSummarizer
 from team_names import file_token
 
 
@@ -17,10 +19,10 @@ def load_weekly_data(team_name: str, start: datetime, end: datetime, run_date: d
     match and story once, selected by kickoff/publish time (edition.py)."""
     token = file_token(team_name)
 
-    match_blocks = edition.load_matches(token, start, end, run_date)
-    matches_data = edition.matches_markdown(team_name, match_blocks, start, end, fixtures)
+    matches = edition.load_matches(token, start, end, run_date)
+    matches_data = edition.matches_markdown(team_name, matches, start, end, fixtures)
     transfers_data = edition.transfers_markdown(team_name, edition.load_transfers(token, start, end, run_date))
-    news_items = edition.edition_news(token, team_name, start, end, run_date, match_blocks)
+    news_items = edition.edition_news(token, team_name, start, end, run_date, matches)
 
     return matches_data, transfers_data, news_items
 
@@ -57,10 +59,14 @@ def edition_inputs(team_name: str, run_date: datetime, news_items, block_info: d
     }
 
 
-def generate_edition(team_name: str, run_date: datetime, summarizer=llmSummarizer) -> Tuple[str, dict]:
+def generate_edition(team_name: str, run_date: datetime, summarizer=None) -> Tuple[str, dict]:
     """One team's newsletter for the edition of `run_date`, and its inputs
     record. The LLM calls it made are left in summarizer.calls
-    (evaluate/harness.py reuses this with other models and prompts)."""
+    (evaluate/harness.py reuses this with other models and prompts).
+
+    A summarizer keeps the state of one edition (its calls, raw and tidied
+    sections), so editions generated at the same time need one each."""
+    summarizer = summarizer or LLMSummarizer()
     start, end = edition.edition_window(run_date)
     fixtures = edition.load_fixtures(file_token(team_name), start, run_date)
     matches_data, transfers_data, news_items = load_weekly_data(team_name, start, end, run_date, fixtures)
@@ -97,10 +103,35 @@ def write_usage(folder: str, model: str, usage_by_team: dict) -> None:
         json.dump(usage, f, indent=1)
 
 
+# Clubs are generated side by side: each one is two LLM calls of up to about
+# a minute, and one after another the week's 11 clubs took 12-14 minutes.
+# The calls are independent, so the run takes about as long as its slowest
+# clubs, with the same calls and tokens.
+WORKERS = 6
+
+
+def generate_all(team_names, run_date: datetime, folder: str, workers: int = WORKERS) -> dict:
+    """Generate and write each club's edition, `workers` at a time. Returns
+    {team: its LLM calls}, in the order given."""
+    def one(team_name):
+        summarizer = LLMSummarizer()
+        started = time.perf_counter()
+        newsletter, inputs = generate_edition(team_name, run_date, summarizer)
+        path = write_edition(folder, team_name, newsletter, inputs)
+        print(f"Generated: {path} ({time.perf_counter() - started:.0f}s)")
+        return team_name, summarizer
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        done = list(pool.map(one, team_names))
+    return {team_name: summarizer.calls for team_name, summarizer in done}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Generate this week's newsletter for each team")
     parser.add_argument("--date", help="Generate as if run on this day (YYYYMMDD); defaults to today (UTC)")
     parser.add_argument("--team", help="Only generate this team (partial match)")
+    parser.add_argument("--workers", type=int, default=WORKERS,
+                        help=f"Clubs generated at the same time (default {WORKERS}; 1 = one after another)")
     args = parser.parse_args()
 
     run_date = (
@@ -112,16 +143,11 @@ if __name__ == "__main__":
     folder = f"datas/newsletter/{run_str}"
     print(f"Edition {run_str}: matches and news from {edition.date_range_label(start, end)} (UTC)")
 
-    usage_by_team = {}
-    for team in TEAMS:
-        team_name = team['name']
-        if args.team and args.team.lower() not in team_name.lower():
-            continue
-        newsletter, inputs = generate_edition(team_name, run_date)
-        output_path = write_edition(folder, team_name, newsletter, inputs)
-        usage_by_team[team_name] = llmSummarizer.calls
-
-        print(f"Generated: {output_path}")
+    team_names = [t['name'] for t in TEAMS if not args.team or args.team.lower() in t['name'].lower()]
+    started = time.perf_counter()
+    usage_by_team = generate_all(team_names, run_date, folder, args.workers)
+    print(f"{len(team_names)} edition(s) in {time.perf_counter() - started:.0f}s "
+          f"({args.workers} at a time)")
 
     if usage_by_team:
-        write_usage(folder, llmSummarizer.model, usage_by_team)
+        write_usage(folder, MODEL, usage_by_team)

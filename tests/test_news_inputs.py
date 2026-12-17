@@ -15,6 +15,7 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import edition
+from models import Match
 from evaluate import utils
 from evaluate.evaluate_main import evaluate_newsletter
 from scrappers.news_rss import NewsRSS
@@ -113,7 +114,7 @@ class EditionNewsTest(DataDir):
             ]))
 
     def news(self):
-        return edition.edition_news("Arsenal", "Arsenal", START, END, RUN, [MATCH], root=self.root)
+        return edition.edition_news("Arsenal", "Arsenal", START, END, RUN, [Match.from_block(MATCH)], root=self.root)
 
     def test_bbc_wins_duplicates_and_google_bbc_items_drop_on_bbc_days(self):
         links = [i.link for i in self.news()]

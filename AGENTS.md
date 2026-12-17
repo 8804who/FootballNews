@@ -85,8 +85,11 @@ The pipeline is three scripts in three workflows chained by `gh workflow run` (c
 
 ```
 1. collect_news.py  (daily 00:30 UTC / 09:30 KST, GitHub cron; looks LOOKBACK_DAYS=3 back so a failed day self-heals)
-     ├── scrappers/fotmob.py      → FotMob (Playwright + API) → datas/fotmob/YYYYMMDD/team_daily_report_{team}_{matches,transfers}.md
+     ├── scrappers/fotmob.py      → FotMob (Playwright + API) → datas/fotmob/YYYYMMDD/team_daily_report_{team}_matches.json
+     │                                                            (models.Match; folders before Dec 2026 have _matches.md)
+     │                                                          + team_daily_report_{team}_transfers.md
      │                                                          + team_daily_report_{team}_fixtures.json (full fixture list, shootouts)
+     │                               a match an earlier run scraped ≥6h after kickoff is copied, not scraped again
      │                                                          + team_daily_report_{team}_overview.json (league table, injuries)
      └── scrappers/news_rss.py    → Google News RSS           → datas/news_rss/YYYYMMDD/team_daily_report_{team}.md
                                      ("- [YYYY-MM-DD HH:MM] headline (url)"; club landing pages dropped)
@@ -97,7 +100,9 @@ The pipeline is three scripts in three workflows chained by `gh workflow run` (c
 2. generate_newsletter.py  (weekly, started by collect_news)
      download the folders from last Monday through today (9 folders)
      ├── edition.py               → the edition covers last Monday 00:00 UTC → this Monday 00:00 UTC;
-     │                               matches/transfers/headlines selected by kickoff/publish time, each once
+     │                               matches/transfers/headlines selected by kickoff/publish time, each once;
+     │                               models.Match.block is the only renderer of the model's match markdown
+     │                               (clubs are generated 6 at a time, --workers)
      ├── summarizers/llm.py (LLMSummarizer) → ChatOpenAI, few-shot examples as chat turns
      │                               then summarizers/tidy.py (dashes, title line breaks, club particles)
      ├── summarizers/blocks.py   → 📍 순위 & 다음 경기 · 🏥 결장 예상, rendered by code from FotMob (no LLM)
@@ -121,6 +126,7 @@ A collection folder's date is the day `collect_news.py` *ran*, not the match dat
 ### Key Details
 
 - **fotmob.py** is the most complex scraper: uses Playwright to render match pages and extract events, stats, substitutions, goals, cards, etc.
+- **Matches** are `models.Match` everywhere after collection: `edition.load_matches` reads a folder's `matches.json`, or its `matches.md` for folders collected before Dec 2026 (keeping the original text, so old editions' model input and scores don't move). `models.render_block` reproduces the old file format byte for byte; generate, the evaluation and the gate all read the same objects. Match identity in a week stays (kickoff, opponent), so old and new folders deduplicate against each other; the FotMob id joins a match to its fixture (shootouts, coverage) and keys the collection cache.
 - **Adding a club**: `setting.yml` + its FotMob id, BBC slug, `aliases` and opponent `readings` in `teams.yml`. Home/away comes from FotMob's team id and the table from the club's `primaryLeagueId`, because FotMob's fixtures use short names ("PSG"). Never give PSG a bare "Paris" alias: `normalize()` drops "FC", so it would also match Paris FC.
 - **llm.py** sends the rules as a system message, each `example.yml` few-shot example as a labelled earlier user/assistant turn, and the real input as the last message, so the model answers the real input and never an example (sent as one string, it answered examples and invented transfer news). Tone is defined in `prompt.yml`.
 - **prompt.yml** entries are text blocks (`|`), each sent to the model as one block; `tests/test_tidy.py` guards that. Keep prompt.yml and example.yml free of long dashes and arrows (the model copies them) and of real names.

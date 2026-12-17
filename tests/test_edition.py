@@ -7,6 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import edition
+from models import Match
 
 UTC = timezone.utc
 
@@ -81,7 +82,7 @@ class LoadMatchesTest(DataDirTestCase):
                    matches_file(match_block("Nottm Forest", "2026-10-18 14:00", "Away", "0 - 1")))
         self.write("fotmob", "20261022", "team_daily_report_Arsenal_matches.md",
                    matches_file(match_block("Bayern München", "2026-10-21 19:00", "Away", "2 - 2")))
-        self.assertEqual([edition.match_opponent(b) for b in self.load()], ["Bayern München"])
+        self.assertEqual([m.opponent for m in self.load()], ["Bayern München"])
 
     def test_a_match_collected_on_several_days_appears_once(self):
         block = match_block("Bayern München", "2026-10-21 19:00", "Away", "2 - 2")
@@ -94,17 +95,18 @@ class LoadMatchesTest(DataDirTestCase):
         self.write("fotmob", "20261027", "team_daily_report_Arsenal_matches.md",
                    matches_file(match_block("Burnley", "2026-10-24 14:00")))
         blocks = self.load(datetime(2026, 10, 27, 9, tzinfo=UTC))
-        self.assertEqual([edition.match_opponent(b) for b in blocks], ["Burnley"])
+        self.assertEqual([m.opponent for m in blocks], ["Burnley"])
 
     def test_the_latest_copy_of_a_match_wins(self):
         partial = match_block("Como", "2026-10-21 16:45", "Away", "4 - 1", events="- partial\n")
         final = match_block("Como", "2026-10-21 16:45", "Away", "4 - 1", events="- final\n")
         self.write("fotmob", "20261022", "team_daily_report_Arsenal_matches.md", matches_file(partial))
         self.write("fotmob", "20261023", "team_daily_report_Arsenal_matches.md", matches_file(final))
-        self.assertIn("- final", self.load()[0])
+        self.assertIn("- final", self.load()[0].block)
 
     def test_matches_markdown_puts_all_blocks_under_one_header(self):
-        blocks = [match_block("Como", "2026-10-21 16:45"), match_block("Leeds", "2026-10-25 14:00")]
+        blocks = [Match.from_block(match_block("Como", "2026-10-21 16:45")),
+                  Match.from_block(match_block("Leeds", "2026-10-25 14:00"))]
         start, end = edition.edition_window(self.RUN)
         text = edition.matches_markdown("Arsenal", blocks, start, end)
         self.assertEqual(text.count("Weekly Report: Arsenal"), 1)
@@ -181,7 +183,7 @@ class LoadTransfersTest(DataDirTestCase):
 
 class ShootoutTest(unittest.TestCase):
     def test_a_cup_tie_decided_on_penalties_says_so(self):
-        block = match_block("Fleetwood", "2026-10-27 20:00", venue="Away", score="1 - 1")
+        block = Match.from_block(match_block("Fleetwood", "2026-10-27 20:00", venue="Away", score="1 - 1"))
         fixtures = [{"utc_time": "2026-10-27T20:00:00.000Z", "home": "Fleetwood", "away": "Arsenal",
                      "decided": "After penalties", "home_total": 6, "away_total": 4}]
         start, end = edition.edition_window(datetime(2026, 11, 2, tzinfo=UTC))

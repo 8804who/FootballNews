@@ -39,7 +39,8 @@ def source_files(token: str, date_str: str) -> dict:
     start, _ = edition.edition_window(date)
     files = {}
     for d in edition.folder_dates(start, date):
-        for rel in (f"fotmob/{d}/team_daily_report_{token}_matches.md",
+        for rel in (f"fotmob/{d}/team_daily_report_{token}_matches.json",
+                    f"fotmob/{d}/team_daily_report_{token}_matches.md",
                     f"fotmob/{d}/team_daily_report_{token}_transfers.md",
                     f"fotmob/{d}/team_daily_report_{token}_fixtures.json",
                     f"news_rss/{d}/team_daily_report_{token}.md"):

@@ -6,6 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from evaluate import gate
+from models import Match
 
 UTC = timezone.utc
 RUN = datetime(2026, 10, 26, tzinfo=UTC)
@@ -32,7 +33,7 @@ Arsenal이 원정에서 Bayern München과 2-2로 비겼습니다. Declan Rice�
 def sources(matches=(), words=(), links=(), fixtures=None):
     return {
         "start": datetime(2026, 10, 19, tzinfo=UTC), "end": RUN,
-        "blocks": [], "matches": list(matches), "text": "",
+        "collected": [], "matches": list(matches), "text": "",
         "words": set(words), "links": set(links), "fixtures": fixtures,
     }
 
@@ -117,7 +118,7 @@ class NewChecksTest(unittest.TestCase):
         never_behind = ("## 🏟️ Match: vs Bayern München\n- **Date:** 2026-10-21 19:00\n- **Venue:** Away\n- **Score:** 1 - 2\n"
                         "- `10'` **Arsenal**:  - ⚽ Goal: A (0 - 1)\n- `50'` **Bayern München**:  - ⚽ Goal: B (1 - 1)\n"
                         "- `80'` **Arsenal**:  - ⚽ Goal: C (1 - 2)\n---\n")
-        own = dict(ARSENAL, blocks=[never_behind])
+        own = dict(ARSENAL, collected=[Match.from_block(never_behind)])
         claim = EDITION.replace("2-2로 비겼습니다.", "2-2로 비겼습니다. 후반에 경기를 뒤집었습니다.")
         self.assertIn("says 역전/뒤집 but no match this week changed leader", self.check(claim, own)["warnings"])
         attempt = EDITION.replace("2-2로 비겼습니다.", "2-2로 비겼습니다. 끝까지 뒤집으려 했습니다.")

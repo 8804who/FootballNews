@@ -20,14 +20,11 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple
 
+from models import Match, parse_utc, split_blocks
 from team_names import aliases, distinctive_words, fold, normalize
 
 DATA_ROOT = Path(__file__).resolve().parent / "datas"
 
-_MATCH_HEADER_RE = re.compile(r"^## .*?Match: (?:vs|@) (.+)$", re.MULTILINE)
-_KICKOFF_RE = re.compile(r"^- \*\*Date:\*\* (\d{4}-\d{2}-\d{2} \d{2}:\d{2})", re.MULTILINE)
-_VENUE_RE = re.compile(r"^- \*\*Venue:\*\* (Home|Away)", re.MULTILINE)
-_SCORE_LINE_RE = re.compile(r"^- \*\*Score:\*\* (\d+)\s*-\s*(\d+)[ \t]*$", re.MULTILINE)
 _TRANSFER_DATE_RE = re.compile(r"\*\*Date:\*\* (\d{4}-\d{2}-\d{2})")
 # "- [2026-10-20 07:00] Headline - Outlet (https://…)"; files written before
 # collect_news stored publish times have no "[…]" prefix.
@@ -57,19 +54,6 @@ def _utc(moment: datetime) -> datetime:
     return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment.astimezone(timezone.utc)
 
 
-def parse_utc(stamp: Optional[str]) -> Optional[datetime]:
-    """FotMob's ISO timestamps, with or without milliseconds
-    ("2026-11-08T20:00:00.000Z", "2026-12-14T09:47:08Z"), in UTC; None if
-    missing or unreadable. FotMob dropped the milliseconds from some fields
-    in Dec 2026, and a strict "%S.%fZ" format then rejected every value."""
-    if not stamp:
-        return None
-    try:
-        return _utc(datetime.fromisoformat(stamp.replace("Z", "+00:00")))
-    except ValueError:
-        return None
-
-
 def edition_window(run_date: datetime) -> Tuple[datetime, datetime]:
     """(start, end) for an edition generated on `run_date`: the 7 days before
     that week's Monday, in UTC. Any run from Monday to Sunday gets the same
@@ -95,102 +79,110 @@ def folder_dates(start: datetime, run_date: datetime) -> List[str]:
 
 # ─────────────────────────── matches ────────────────────────────────────────
 
-def split_match_blocks(text: str) -> List[str]:
-    """The '## 🏟️ Match: vs …' sections of a collect_news matches file."""
-    starts = [m.start() for m in _MATCH_HEADER_RE.finditer(text)]
-    return [text[a:b] for a, b in zip(starts, starts[1:] + [len(text)])]
-
-
-def match_kickoff(block: str) -> Optional[datetime]:
-    m = _KICKOFF_RE.search(block)
-    return datetime.strptime(m.group(1), "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc) if m else None
-
-
-def match_opponent(block: str) -> str:
-    m = _MATCH_HEADER_RE.search(block)
-    return m.group(1).strip() if m else ""
-
-
 def load_matches(token: str, start: datetime, end: datetime, run_date: datetime,
-                 root: Path = DATA_ROOT) -> List[str]:
-    """Match blocks that kicked off in [start, end), oldest first, each once.
+                 root: Path = DATA_ROOT) -> List[Match]:
+    """Matches that kicked off in [start, end), oldest first, each once.
     A match collected on several days keeps its latest copy, since later runs
-    see FotMob's final events and stats."""
+    see FotMob's final events and stats.
+
+    A folder's matches.json (collect_news.py, from Dec 2026) is read when it
+    has one, else its matches.md. Both give the same Match, and the same text
+    for the model (models.render_block reproduces the old file format)."""
     found = {}
     for d in folder_dates(start, run_date):
-        path = root / "fotmob" / d / f"team_daily_report_{token}_matches.md"
-        if not path.exists():
-            continue
-        for block in split_match_blocks(path.read_text(encoding="utf-8")):
-            kickoff = match_kickoff(block)
-            if kickoff and start <= kickoff < end:
-                found[(kickoff, match_opponent(block))] = block
+        for match in _folder_matches(root / "fotmob" / d, token):
+            if match.kickoff and start <= match.kickoff < end:
+                found[(match.kickoff, match.opponent)] = match
     return [found[k] for k in sorted(found)]
 
 
-def shootout(block: str, fixtures: Optional[List[dict]]) -> Optional[str]:
+def _folder_matches(folder: Path, token: str) -> List[Match]:
+    path = folder / f"team_daily_report_{token}_matches.json"
+    if path.exists():
+        return [Match.from_fotmob(m) for m in json.loads(path.read_text(encoding="utf-8"))]
+    path = folder / f"team_daily_report_{token}_matches.md"
+    if path.exists():
+        return [Match.from_block(b) for b in split_blocks(path.read_text(encoding="utf-8"))]
+    return []
+
+
+def _fixture_of(match: Match, fixtures: Sequence[dict]) -> Optional[dict]:
+    """The match's entry in FotMob's fixture list: by match id, or by kickoff
+    for matches collected before ids were saved."""
+    for f in fixtures:
+        if (f.get("id") == match.id) if match.id is not None else (fixture_kickoff(f) == match.kickoff):
+            return f
+    return None
+
+
+def shootout(match: Match, fixtures: Optional[List[dict]]) -> Optional[str]:
     """'Fleetwood won 5-3 on penalties' when FotMob's fixture list says this
     match went to penalties (fixture lists saved from Oct 31 2026 on). The
     match report itself only has the 1-1, which reads as a draw: Arsenal's
     cup exit to Fleetwood would have gone out as '1-1로 비겼습니다'."""
-    kickoff, score = match_kickoff(block), match_score(block)
-    if not (kickoff and score and fixtures):
+    score = match.score
+    if not (match.kickoff and score and fixtures):
         return None
-    for f in fixtures:
-        if fixture_kickoff(f) != kickoff or f.get("decided") != "After penalties":
-            continue
-        try:
-            home_pens, away_pens = int(f["home_total"]) - score[0], int(f["away_total"]) - score[1]
-        except (KeyError, TypeError, ValueError):
-            return None
-        if home_pens == away_pens:
-            return None
-        winner = f.get("home") if home_pens > away_pens else f.get("away")
-        return f"{winner} won {max(home_pens, away_pens)}-{min(home_pens, away_pens)} on penalties"
-    return None
+    f = _fixture_of(match, fixtures)
+    if not f or f.get("decided") != "After penalties":
+        return None
+    try:
+        home_pens, away_pens = int(f["home_total"]) - score[0], int(f["away_total"]) - score[1]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if home_pens == away_pens:
+        return None
+    winner = f.get("home") if home_pens > away_pens else f.get("away")
+    return f"{winner} won {max(home_pens, away_pens)}-{min(home_pens, away_pens)} on penalties"
 
 
-def with_result_line(block: str, team_name: str) -> str:
-    """Add "- **Result:** Fulham 2 - 3 Chelsea (Chelsea won)" after the score.
+def result_line(match: Match, team_name: str, note: Optional[str] = None) -> Optional[str]:
+    """"- **Result:** Fulham 2 - 3 Chelsea (Chelsea won)", or None without a
+    venue, a plain score or an opponent.
 
     The score is always home-away, and models misread it for away games:
     "Venue: Away, Score: 2 - 3" came out as a 2-3 defeat in a sent edition
     (Chelsea at Fulham, Aug 31), and the evaluation's own judge model made
     the same mistake. Spelling out who won removes the guesswork.
     """
-    venue, score, opponent = _VENUE_RE.search(block), _SCORE_LINE_RE.search(block), match_opponent(block)
-    if not (venue and score and opponent):
-        return block
-    home_goals, away_goals = int(score.group(1)), int(score.group(2))
-    at_home = venue.group(1) == "Home"
-    home, away = (team_name, opponent) if at_home else (opponent, team_name)
+    sides, score = match.sides(team_name), match.score
+    if not (sides and score and match.opponent):
+        return None
+    home_goals, away_goals = score
+    at_home = match.venue == "Home"
     ours, theirs = (home_goals, away_goals) if at_home else (away_goals, home_goals)
     outcome = "won" if ours > theirs else "lost" if ours < theirs else "drew"
-    line = f"\n- **Result:** {home} {home_goals} - {away_goals} {away} ({team_name} {outcome})"
-    return block[:score.end()] + line + block[score.end():]
+    extra = f"; {note}" if note else ""
+    return f"- **Result:** {sides[0]} {home_goals} - {away_goals} {sides[1]} ({team_name} {outcome}{extra})"
 
 
-def matches_markdown(team_name: str, blocks: Sequence[str], start: datetime, end: datetime,
+_SCORE_LINE_RE = re.compile(r"^- \*\*Score:\*\* .*$", re.MULTILINE)
+
+
+def with_result_line(match: Match, team_name: str, note: Optional[str] = None) -> str:
+    """The match's text with its result line under the score."""
+    block, line = match.block, result_line(match, team_name, note)
+    score = _SCORE_LINE_RE.search(block)
+    if not (line and score):
+        return block
+    return block[:score.end()] + "\n" + line + block[score.end():]
+
+
+def matches_markdown(team_name: str, matches: Sequence[Match], start: datetime, end: datetime,
                      fixtures: Optional[List[dict]] = None) -> str:
-    """Selected blocks under the header collect_news.py writes ('' if none),
-    each with an explicit result line (and the shootout, when `fixtures`
+    """The matches as the model reads them ('' if none): one header, then each
+    match with an explicit result line (and the shootout, when `fixtures`
     shows one)."""
-    if not blocks:
+    if not matches:
         return ""
     header = f"# 📅 Weekly Report: {team_name}\n**Period:** {date_range_label(start, end)}\n\n---\n\n"
-    blocks = [_with_shootout(with_result_line(b, team_name), shootout(b, fixtures)) for b in blocks]
+    blocks = [with_result_line(m, team_name, shootout(m, fixtures)) for m in matches]
     return header + "".join(b if b.endswith("\n") else b + "\n" for b in blocks)
 
 
-def _with_shootout(block: str, note: Optional[str]) -> str:
-    if not note:
-        return block
-    return re.sub(r"(^- \*\*Result:\*\* .*?)\)$", rf"\1; {note})", block, count=1, flags=re.MULTILINE)
-
-
-def played_matches(blocks: Sequence[str]) -> List[Tuple[datetime, str]]:
+def played_matches(matches: Sequence[Match]) -> List[Tuple[datetime, str]]:
     """(kickoff, opponent) for each selected match."""
-    return [(match_kickoff(b), match_opponent(b)) for b in blocks]
+    return [(m.kickoff, m.opponent) for m in matches]
 
 
 def load_fixtures(token: str, start: datetime, run_date: datetime,
@@ -208,18 +200,19 @@ def fixture_kickoff(fixture: dict) -> Optional[datetime]:
     return parse_utc(fixture.get("utc_time"))
 
 
-def uncollected_fixtures(fixtures: Optional[List[dict]], blocks: Sequence[str],
+def uncollected_fixtures(fixtures: Optional[List[dict]], matches: Sequence[Match],
                          start: datetime, end: datetime) -> Tuple[int, List[dict]]:
     """(finished fixtures this week per FotMob's list, the ones with no
     collected match). A newsletter can be faithful to its source and still
     miss the weekend if collection failed; this is how that shows."""
     if not fixtures:
         return 0, []
-    collected = {match_kickoff(b) for b in blocks}
+    kickoffs = {m.kickoff for m in matches}
+    ids = {m.id for m in matches if m.id is not None}
     finished = [f for f in fixtures
                 if f.get("finished") and not f.get("cancelled")
                 and (k := fixture_kickoff(f)) and start <= k < end]
-    return len(finished), [f for f in finished if fixture_kickoff(f) not in collected]
+    return len(finished), [f for f in finished if fixture_kickoff(f) not in kickoffs and f.get("id") not in ids]
 
 
 # ─────────────────────────── transfers ──────────────────────────────────────
@@ -384,21 +377,15 @@ def load_bbc_news(token: str, team_name: str, start: datetime, end: datetime, ru
     return sorted(items, key=_news_order)
 
 
-def match_score(block: str) -> Optional[Tuple[int, int]]:
-    """(home goals, away goals) of a collected match block."""
-    m = _SCORE_LINE_RE.search(block)
-    return (int(m.group(1)), int(m.group(2))) if m else None
-
-
-def _is_match_report(item: NewsItem, blocks: Sequence[str]) -> bool:
+def _is_match_report(item: NewsItem, matches: Sequence[Match]) -> bool:
     """A report of a match that's already on this edition's scoreboard:
     "Arsenal 2-0 Everton: Konsa and Gabriel …", published after kickoff.
     Requiring that match's own final score keeps "out for 2-3 weeks" and
     "4-3-3" stories."""
     if item.published is None:
         return False
-    for block in blocks:
-        kickoff, score, opponent = match_kickoff(block), match_score(block), match_opponent(block)
+    for match in matches:
+        kickoff, score, opponent = match.kickoff, match.score, match.opponent
         if not (kickoff and score and opponent) or item.published < kickoff:
             continue
         a, b = score
@@ -408,7 +395,7 @@ def _is_match_report(item: NewsItem, blocks: Sequence[str]) -> bool:
 
 
 def edition_news(token: str, team_name: str, start: datetime, end: datetime, run_date: datetime,
-                 blocks: Sequence[str] = (), root: Path = DATA_ROOT) -> List[NewsItem]:
+                 matches: Sequence[Match] = (), root: Path = DATA_ROOT) -> List[NewsItem]:
     """The stories an edition is generated from: BBC's club feed merged with
     Google News, minus match reports already on the scoreboard.
 
@@ -420,7 +407,7 @@ def edition_news(token: str, team_name: str, start: datetime, end: datetime, run
     from inputs/{team}.json, and editions from before it existed keep being
     scored against load_news alone, so their scores don't move.
     """
-    played = played_matches(blocks)
+    played = played_matches(matches)
     bbc = load_bbc_news(token, team_name, start, end, run_date, played, root)
     bbc_days = {item.collected for item in bbc}
     seen = {normalize(item.title) for item in bbc}
@@ -431,7 +418,7 @@ def edition_news(token: str, team_name: str, start: datetime, end: datetime, run
         if item.outlet.startswith("BBC") and item.collected in bbc_days:
             continue
         merged.append(item)
-    return sorted((i for i in merged if not _is_match_report(i, blocks)), key=_news_order)
+    return sorted((i for i in merged if not _is_match_report(i, matches)), key=_news_order)
 
 
 # ─────────────────────────── table and injuries ─────────────────────────────

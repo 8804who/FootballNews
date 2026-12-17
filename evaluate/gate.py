@@ -45,6 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import edition
 import newsletter_sections as sections
+from models import Match
 from evaluate import hallucination, language_compliance, match_facts, news_grounding, score_accuracy
 from evaluate import utils
 from evaluate.utils import (
@@ -92,8 +93,8 @@ def club_sources(token: str, date: datetime, inputs: Dict = None) -> Dict:
     (generate_newsletter.edition_inputs) when it has one, else a re-read of
     datas/ as the pipeline did before records existed."""
     start, end = edition.edition_window(date)
-    blocks = load_match_blocks(token, date)
-    matches, players = load_fotmob_for_team(token, date)
+    collected = load_match_blocks(token, date)
+    matches, players = load_fotmob_for_team(token, date, collected)
     items = news_items_from_inputs(inputs) if inputs is not None else load_news_items_for_team(token, date)
     news_text = load_news_source_for_team(token, date, items)
     players = players | set((inputs or {}).get("shown_separately") or [])
@@ -101,9 +102,9 @@ def club_sources(token: str, date: datetime, inputs: Dict = None) -> Dict:
     return {
         "start": start,
         "end": end,
-        "blocks": blocks,
+        "collected": collected,
         "matches": matches,
-        "text": edition.matches_markdown(team_from_token(token), blocks, start, end) + "\n" + news_text,
+        "text": edition.matches_markdown(team_from_token(token), collected, start, end) + "\n" + news_text,
         "words": _words(names) | news_grounding.build_source_words(news_text, players),
         "links": {item.link for item in items},
         "items": {item.link: item for item in items},
@@ -113,7 +114,7 @@ def club_sources(token: str, date: datetime, inputs: Dict = None) -> Dict:
 
 def _uncollected_fixtures(src: Dict) -> List[str]:
     """Finished fixtures this week (per FotMob's list) with no collected match."""
-    _, missing = edition.uncollected_fixtures(src["fixtures"], src["blocks"], src["start"], src["end"])
+    _, missing = edition.uncollected_fixtures(src["fixtures"], src["collected"], src["start"], src["end"])
     return [f"FotMob lists {f.get('home')} {f.get('score')} {f.get('away')} ({f.get('tournament')}, "
             f"{edition.fixture_kickoff(f):%Y-%m-%d %H:%M} UTC), but it was never collected" for f in missing]
 
@@ -164,16 +165,13 @@ def _confirmed_from_rumors(text: str, items_by_link: Dict) -> List[str]:
     return found
 
 
-_GOAL_SCORE_RE = re.compile(r"Goal:[^\n(]*\((\d+)\s*-\s*(\d+)\)")
-
-
-def _had_lead_change(block: str) -> bool:
+def _had_lead_change(match: Match) -> bool:
     """A team that trailed later led (running scores of the goal events)."""
     leaders = []
-    for home, away in _GOAL_SCORE_RE.findall(block):
-        diff = int(home) - int(away)
-        if diff:
-            leaders.append(diff > 0)
+    for e in match.events:
+        score = e.running_score if e.type == "goal" else None
+        if score and score[0] != score[1]:
+            leaders.append(score[0] > score[1])
     return any(a != b for a, b in zip(leaders, leaders[1:]))
 
 
@@ -183,12 +181,12 @@ _COMEBACK_RE = re.compile(r"역전|뒤집(?:었|고|은)")
 _MATCH_SECTION_RE = sections.section_re(sections.HEADLINE, sections.MATCH_OF_WEEK, sections.SCOREBOARD)
 
 
-def _comeback_without_lead_change(plain: str, blocks: List[str]) -> bool:
+def _comeback_without_lead_change(plain: str, collected: List[Match]) -> bool:
     """The match sections claim a comeback in a week where no match changed
     leader (a team ahead, later behind)."""
     match_text = "\n".join(_MATCH_SECTION_RE.findall(plain))
-    return (bool(blocks) and _COMEBACK_RE.search(match_text) is not None
-            and not any(map(_had_lead_change, blocks)))
+    return (bool(collected) and _COMEBACK_RE.search(match_text) is not None
+            and not any(map(_had_lead_change, collected)))
 
 
 def check_edition(token: str, text: str, all_sources: Dict[str, Dict]) -> Dict:
@@ -233,7 +231,7 @@ def check_edition(token: str, text: str, all_sources: Dict[str, Dict]) -> Dict:
             problems.append(f"source link not among this club's headlines this week: [{label}]({url[:60]}…)")
 
     # Warnings
-    facts = match_facts.evaluate(plain, src["blocks"])
+    facts = match_facts.evaluate(plain, src["collected"])
     if facts["failed"]:
         warnings.append("match facts not in this week's events: " + "; ".join(facts["failed"]))
     if untraceable:
@@ -243,7 +241,7 @@ def check_edition(token: str, text: str, all_sources: Dict[str, Dict]) -> Dict:
         warnings.append(f"{unlinked} news item(s) without a source link")
     for found in _confirmed_from_rumors(text, src.get("items") or {}):
         warnings.append(f"확정 item cites a rumor or gossip story: {found}")
-    if _comeback_without_lead_change(plain, src["blocks"]):
+    if _comeback_without_lead_change(plain, src["collected"]):
         warnings.append("says 역전/뒤집 but no match this week changed leader")
     lang = language_compliance.evaluate(text)
     if not lang["passed"]:

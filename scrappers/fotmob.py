@@ -4,7 +4,7 @@ import time
 
 from playwright.sync_api import sync_playwright
 
-from edition import parse_utc
+from models import Match, parse_utc
 
 
 def _is_team_payload(data):
@@ -78,8 +78,16 @@ class FotMobCrawler:
         return team_data
 
 
-    def get_team_matches(self, start_date, end_date, team_data, team_id):
-        """Collect raw data for the team's recent matches"""
+    def get_team_matches(self, start_date, end_date, team_data, team_id, known=None):
+        """The team's finished matches that kicked off in [start_date,
+        end_date], as matches.json entries (models.Match.from_fotmob).
+
+        `known` maps FotMob match ids to entries saved by earlier runs. One
+        that was scraped after FotMob's data settled (models.SETTLED_AFTER)
+        and still has the same score is reused instead of opening the match
+        page again: each run looks a few days back, so without this every
+        match was scraped on three days in a row."""
+        known = known or {}
         # Home/away by FotMob's team id: fixtures use short names that differ
         # from the team page's ("PSG" vs "Paris Saint-Germain").
         own_id = str(team_data.get('details', {}).get('id') or team_id)
@@ -104,6 +112,12 @@ class FotMobCrawler:
                 if not finished:
                     continue
                 
+                cached = known.get(match.get('id'))
+                if (cached and cached.get('score') == match.get('status', {}).get('scoreStr')
+                        and Match.from_fotmob(cached).settled):
+                    matches.append(cached)
+                    continue
+
                 match_url = match.get('pageUrl')
                 opponent = match.get('opponent', {}).get('name')
                 score = match.get('status', {}).get('scoreStr')
@@ -114,8 +128,9 @@ class FotMobCrawler:
                 details = self._analyze_match_details(match_url)
                 
                 match_summary = {
+                    "id": match.get('id'),
                     "utc_date": match_time_str,
-                    "local_date_str": match_date.strftime("%Y-%m-%d %H:%M"),
+                    "scraped_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "opponent": opponent,
                     "score": score,
                     "home_team": home_team, 
@@ -191,8 +206,10 @@ class FotMobCrawler:
         return transfers
 
 
-    def get_team_data(self, start_date, end_date, team_id):
-        """Collect match and transfer data for the team within the given date range"""
+    def get_team_data(self, start_date, end_date, team_id, known_matches=None):
+        """Collect match and transfer data for the team within the given date
+        range. `known_matches` (id → matches.json entry) lets settled matches
+        from earlier runs be reused instead of scraped again."""
         if isinstance(start_date, str):
             start_date = datetime.strptime(start_date, '%Y%m%d').replace(tzinfo=timezone.utc)
         if isinstance(end_date, str):
@@ -202,13 +219,15 @@ class FotMobCrawler:
         if not team_data:
             return None
 
-        matches_data = self.get_team_matches(start_date, end_date, team_data, team_id)
+        known_matches = known_matches or {}
+        matches_data = self.get_team_matches(start_date, end_date, team_data, team_id, known_matches)
         transfers_data = self.get_team_transfers(start_date, end_date, team_data, team_id)
 
         report_data = {
             "team_name": team_data['details']['name'],
             "period": f"{start_date.date()} ~ {end_date.date()}",
             "matches": matches_data,
+            "reused": sum(1 for m in matches_data if known_matches.get(m.get("id")) is m),
             "transfers": transfers_data,
             "fixtures": self.get_fixture_list(team_data),
             "overview": self.get_overview(team_data),
@@ -526,47 +545,6 @@ class FotMobCrawler:
             events.append(data)
         return events
 
-    def generate_matches_markdown_report(self, matches):
-        if not matches:
-            return None
-        md = ""
-        for match in matches:
-            md += f"## 🏟️ Match: vs {match['opponent']}\n"
-            md += f"- **Competition:** {match['competition']}\n"
-            md += f"- **Date:** {match['local_date_str']}\n"
-            md += f"- **Venue:** {match['venue']}\n"
-            md += f"- **Score:** {match['score']}\n"
-            
-            if not match['stats']:
-                md += "- No match stats recorded.\n"
-            else:
-                md += "\n**📊 Match Stats:**\n"
-                md += f"| Stat | {match['home_team']} | {match['away_team']} |\n"
-                md += "|---|:-:|:-:|\n"
-                for s in match['stats'].keys():
-                    if s == 'possesion':
-                        md += f"| Ball Possesion | {match['stats'][s]['home']} | {match['stats'][s]['away']} |\n"
-                    elif s == 'xg_point':
-                        md += f"| Expected goals (xG) | {match['stats'][s]['home']} | {match['stats'][s]['away']} |\n"
-                    elif s == 'total_shots':
-                        md += f"| Total Shots | {match['stats'][s]['home']} | {match['stats'][s]['away']} |\n"
-
-            if not match['events']:
-                md += "- No match events recorded.\n"
-            else:
-                md += "\n**⏱️ Match Events:**\n"
-                for e in match['events']:
-                    md += f"- `{e['time']}'` **{match['home_team'] if e['side'] == 'home' else match['away_team']}**:"
-                    if e['type'] == 'substitution':
-                        md += f"  - 🔄 Player Substitution: {e['player_out']} -> {e['player_in']}\n"
-                    elif e['type'] == 'goal':
-                        md += f"  - ⚽ Goal: {e['scorer']} {e['score']} (assist by {e['assist']})\n"
-                    elif e['type'] == 'card':
-                        md += f"  - {'🟨' if e['card_type'] == 'Yellow Card' else '🟥'} {e['card_type']}: {e['player']}\n"
-            md += "---\n"
-        return md
-
-    
     def generate_transfers_markdown_report(self, transfers):
         if not transfers:
             return None
@@ -576,25 +554,14 @@ class FotMobCrawler:
         return md
 
 
-    def generate_markdown_report(self, data, report_type: str):
-        """Convert collected data into a clean Markdown format for LLM input"""
+    def generate_transfers_report(self, data):
+        """The transfers file collect_news.py writes (Markdown), or None."""
+        if not data['transfers']:
+            return None
         md = f"# 📅 Weekly Report: {data['team_name']}\n"
         md += f"**Period:** {data['period']}\n\n"
-        
         md += "---\n\n"
-
-        if report_type == 'matches':
-            if not data['matches']:
-                return None
-            md += self.generate_matches_markdown_report(data['matches'])
-        elif report_type == 'transfers':
-            if not data['transfers']:
-                return None
-            md += self.generate_transfers_markdown_report(data['transfers'])
-        else:
-            raise ValueError(f"Unknown report type: {report_type}")
-
-        return md
+        return md + self.generate_transfers_markdown_report(data['transfers'])
 
 
 fot_mob_crawler = FotMobCrawler()
