@@ -4,6 +4,30 @@ import time
 
 from playwright.sync_api import sync_playwright
 
+from edition import parse_utc
+
+
+def _is_team_payload(data):
+    """FotMob's team object: what get_team_data reads (details.name, fixtures)."""
+    return isinstance(data, dict) and isinstance(data.get("details"), dict) and "fixtures" in data
+
+
+def team_payload(page_props, team_id):
+    """The team object in a team page's __NEXT_DATA__ pageProps, or None.
+    Each place FotMob has shipped it is tried in turn, and only a value with
+    the team's shape is taken: a present-but-empty "team" key must not hide
+    the SWR fallback, and a fallback of another shape must not crash later."""
+    if not isinstance(page_props, dict):
+        return None
+    candidates = (
+        page_props,
+        page_props.get("team"),
+        # Since 2026-12 FotMob answers the browser's /api/data/teams call
+        # with 403 and ships the team under an SWR fallback key.
+        (page_props.get("fallback") or {}).get(f"team-{team_id}"),
+    )
+    return next((c for c in candidates if _is_team_payload(c)), None)
+
 
 class FotMobCrawler:
     def _get_team_data(self, team_id):
@@ -41,15 +65,7 @@ class FotMobCrawler:
                         "() => JSON.parse(document.getElementById('__NEXT_DATA__').textContent)"
                     )
                     page_props = next_data.get("props", {}).get("pageProps", {})
-                    # Since 2026-12 FotMob answers the browser's /api/data/teams
-                    # call with 403 and ships the team under an SWR fallback key.
-                    fallback = page_props.get("fallback") or {}
-                    if "fixtures" in page_props and "details" in page_props:
-                        team_data = page_props
-                    elif "team" in page_props:
-                        team_data = page_props["team"]
-                    elif isinstance(fallback.get(f"team-{team_id}"), dict):
-                        team_data = fallback[f"team-{team_id}"]
+                    team_data = team_payload(page_props, team_id)
                     if team_data:
                         print("Captured team data from __NEXT_DATA__")
                 except Exception as e:
@@ -77,10 +93,10 @@ class FotMobCrawler:
             if not match_time_str:
                 continue
             
-            try:
-                match_date = datetime.strptime(match_time_str, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
-            except ValueError:
-                continue 
+            match_date = parse_utc(match_time_str)
+            if match_date is None:
+                print(f"⚠ fotmob: unreadable kickoff time {match_time_str!r}, match skipped")
+                continue
             
             if start_date <= match_date <= end_date:
                 finished = match.get('status', {}).get('finished')
@@ -165,17 +181,13 @@ class FotMobCrawler:
                     continue
                 t_date_str = t.get('transferDate')
                 if t_date_str:
-                    try:
-                        # FotMob sends "…T09:47:08Z" here, with no milliseconds
-                        t_date = datetime.fromisoformat(t_date_str.replace("Z", "+00:00")).astimezone(timezone.utc)
-                        if start_date <= t_date <= end_date:
-                            transfers.append({
-                                "player": t.get('name'),
-                                "type": f"{t.get('fromClub')} -> {t.get('toClub')}",
-                                "date": t_date_str
-                            })
-                    except Exception:
-                        pass
+                    t_date = parse_utc(t_date_str)
+                    if t_date and start_date <= t_date <= end_date:
+                        transfers.append({
+                            "player": t.get('name'),
+                            "type": f"{t.get('fromClub')} -> {t.get('toClub')}",
+                            "date": t_date_str
+                        })
         return transfers
 
 

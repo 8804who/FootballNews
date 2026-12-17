@@ -57,6 +57,19 @@ def _utc(moment: datetime) -> datetime:
     return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment.astimezone(timezone.utc)
 
 
+def parse_utc(stamp: Optional[str]) -> Optional[datetime]:
+    """FotMob's ISO timestamps, with or without milliseconds
+    ("2026-11-08T20:00:00.000Z", "2026-12-14T09:47:08Z"), in UTC; None if
+    missing or unreadable. FotMob dropped the milliseconds from some fields
+    in Dec 2026, and a strict "%S.%fZ" format then rejected every value."""
+    if not stamp:
+        return None
+    try:
+        return _utc(datetime.fromisoformat(stamp.replace("Z", "+00:00")))
+    except ValueError:
+        return None
+
+
 def edition_window(run_date: datetime) -> Tuple[datetime, datetime]:
     """(start, end) for an edition generated on `run_date`: the 7 days before
     that week's Monday, in UTC. Any run from Monday to Sunday gets the same
@@ -192,10 +205,7 @@ def load_fixtures(token: str, start: datetime, run_date: datetime,
 
 
 def fixture_kickoff(fixture: dict) -> Optional[datetime]:
-    try:
-        return datetime.strptime(fixture.get("utc_time") or "", "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
+    return parse_utc(fixture.get("utc_time"))
 
 
 def uncollected_fixtures(fixtures: Optional[List[dict]], blocks: Sequence[str],

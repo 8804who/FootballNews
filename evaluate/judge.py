@@ -25,18 +25,29 @@ import time
 from collections import Counter
 from typing import Dict, List, Literal, Mapping, Optional
 
+import yaml
 from pydantic import BaseModel, Field
 
 from newsletter_sections import MATCH_OF_WEEK, section_re
 from evaluate.news_grounding import extract_news_section, split_news_items
-from evaluate.utils import extract_links, strip_links
+from evaluate.utils import BASE_DIR, extract_links, strip_links
 
-# Chosen on six known cases (a reversed result, a reversed headline, a leaked
-# rumor, three correct items), each run twice with a 3-vote majority:
-# gpt-5-mini 6/6 both times; gpt-5.4-mini (no reasoning by default) 5/6 both
-# times. It is also the model that writes the newsletter, so it may share its
-# blind spots — keep it fixed when comparing generator models in harness.py.
-DEFAULT_MODEL = "gpt-5-mini"
+
+def _configured_model() -> str:
+    """setting.yml's judge_model, else the generator's model. Read here, not
+    through config.py, so importing the judge needs no API keys."""
+    data = yaml.safe_load((BASE_DIR / "setting.yml").read_text(encoding="utf-8")) or {}
+    return data.get("judge_model") or data["model"]
+
+
+# Chosen in Oct 2026 on six known cases (a reversed result, a reversed
+# headline, a leaked rumor, three correct items), each run twice with a 3-vote
+# majority: gpt-5-mini 6/6 both times; gpt-5.4-mini (no reasoning by default)
+# 5/6 both times. gpt-5-mini was deprecated in Dec 2026 and replaced by
+# gpt-5.6-luna, which hasn't been re-run on those cases yet. The judge may
+# share the generator's blind spots — keep it fixed when comparing generator
+# models in harness.py.
+DEFAULT_MODEL = _configured_model()
 
 _INSTRUCTIONS = """You fact-check a Korean football newsletter. Each numbered ITEM is Korean text from the newsletter; its SOURCE is what it was written from (English headlines, or the MATCH DATA). Judge facts only, not style or tone.
 

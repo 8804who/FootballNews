@@ -11,7 +11,7 @@ dates: [20260921, 20261019, 20261026]
 
 runs:
   - name: baseline
-    model: gpt-5-mini            # production (setting.yml)
+    model: gpt-5.6-luna          # production (setting.yml)
   - name: gpt-5.4-nano
     model: gpt-5.4-nano
   - name: gpt-5.4-mini
@@ -24,6 +24,6 @@ runs:
 
   # A prompt experiment: copy prompt.yml, change one thing, point at it.
   # - name: shorter-headlines
-  #   model: gpt-5-mini
+  #   model: gpt-5.6-luna
   #   prompt: experiments/prompt_shorter_headlines.yml
   #   examples: example.yml
